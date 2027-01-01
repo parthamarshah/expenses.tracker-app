@@ -42,3 +42,19 @@ export function brandCategory(note, userCats) {
   );
   return match ? match.id : null;
 }
+
+// Apps whose payments are savings, not spending. Kept apart from BRAND_RULES because this
+// resolves to the "investment" id, which brandCategory excludes on purpose. That id is the
+// Savings category by default, but users can rename it to anything, so the label
+// must still read as savings before the rule applies.
+// Anchored to the whole payee so "Gujarat Metro" or a person named "Jar..." never match.
+const SAVINGS_PAYEES = /^jar(\s+gold)?$/i;
+const SAVINGS_LABEL = /saving|invest|\bsip\b|\bgold\b|બચત|बचत/i;
+
+export const isSavingsPayee = (note) => SAVINGS_PAYEES.test((note || "").trim());
+
+export function savingsCategory(note, userCats) {
+  if (!isSavingsPayee(note)) return null;
+  const savings = userCats.find(c => c.id === "investment" && !c.hidden);
+  return savings && SAVINGS_LABEL.test(savings.label || "") ? "investment" : null;
+}
