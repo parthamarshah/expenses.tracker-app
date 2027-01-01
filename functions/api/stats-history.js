@@ -1,5 +1,6 @@
 // Cloudflare Worker: /api/stats-history
-// Public endpoint — returns weekly activity counts for the landing page chart.
+// Public endpoint — returns weekly activity counts. The sign-in page stopped using it
+// in January 2027; kept so tabs still open on the older page keep working.
 // No PII: only counts aggregated by week, no user IDs, amounts, or expense details.
 import { createClient } from "@supabase/supabase-js";
 
