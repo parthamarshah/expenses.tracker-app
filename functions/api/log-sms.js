@@ -1,7 +1,7 @@
 // Cloudflare Pages Function: /api/log-sms
 import { createClient } from "@supabase/supabase-js";
 import { redactSms } from "./_smsRedact.js";
-import { brandCategory } from "./_brandRules.js";
+import { brandCategory, savingsCategory, isSavingsPayee } from "./_brandRules.js";
 
 export async function onRequestPost(context) {
   const { env, request, waitUntil } = context;
@@ -217,7 +217,25 @@ export async function onRequestPost(context) {
     const keyword = firstToken.replace(/^\*+/, "");
     const alnumLen = keyword.replace(/[^a-zA-Z0-9]/g, "").length;
     const maskedLocalLen = keyword.split("@")[0].replace(/[^a-zA-Z0-9]/g, "").length;
-    if (
+    // Known savings payees (Jar Gold) skip the first-token history search below: it would
+    // look for "%Jar%", which also matches "GUJARAT METRO" and files savings as transport.
+    // The user's own past choice for this exact payee still wins over the rule.
+    const savingsCatId = savingsCategory(note, userCats);
+    if (isSavingsPayee(note)) {
+      const { data: prevSame } = await supabase
+        .from("expenses")
+        .select("category")
+        .eq("user_id", userId)
+        .eq("note", note)
+        .neq("category", "trip")
+        .neq("category", "uncategorized")
+        .order("date", { ascending: false })
+        .limit(1);
+      catId = prevSame?.[0]?.category || savingsCatId || "uncategorized";
+      // Old Jar rows may sit in a Savings category that has since been hidden or renamed
+      // to something else; savingsCatId is null then, and new rows must not follow them.
+      if (catId === "investment" && !savingsCatId) catId = "uncategorized";
+    } else if (
       keyword &&
       alnumLen >= 3 &&
       (!isMasked || maskedLocalLen >= 4) &&
@@ -245,7 +263,7 @@ export async function onRequestPost(context) {
     }
     // No personal history for this payee → fall back to well-known brand rules.
     if (catId === "uncategorized") {
-      catId = brandCategory(note, userCats) || "uncategorized";
+      catId = savingsCatId || brandCategory(note, userCats) || "uncategorized";
     }
   } else if (catLower.startsWith("trip_")) {
     tripId = category.replace(/^trip_/i, "");
@@ -577,8 +595,9 @@ function parseSmsNote(sms, bank) {
     const m = sms.match(/\bAt\s+([A-Za-z][A-Za-z0-9 &\-\.\/]{2,40}?)\s+On\s+\d/i);
     if (m) extracted = m[1].trim();
     if (!extracted) {
-      // "to Mr NAME on" / "to NAME via UPI"
-      const m2 = sms.match(/\bto\s+(?:Mr\.?\s+|Mrs\.?\s+|Ms\.?\s+)?([A-Za-z][A-Za-z0-9 &\-\.]{2,40}?)(?=\s+on\s|\s+via\s|\s+Ref|\s*$)/i);
+      // "to Mr NAME on" / "to NAME via UPI". UPI Mandate SMS put a bare date after the
+      // payee with no "On" ("To Jar Gold\n01/01/27\nRef ..."), so a date also ends the name.
+      const m2 = sms.match(/\bto\s+(?:Mr\.?\s+|Mrs\.?\s+|Ms\.?\s+)?([A-Za-z][A-Za-z0-9 &\-\.]{2,40}?)(?=\s+on\s|\s+via\s|\s+Ref|\s+\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\s*$)/i);
       if (m2) extracted = m2[1].trim();
     }
   }

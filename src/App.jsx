@@ -3,6 +3,25 @@ import { supabase, dbToExp, dbToTrip, expToDb, tripToDb } from "./supabase";
 import { useAuth } from "./AuthContext";
 import Auth, { PasswordReset } from "./Auth";
 import { groupUncategorized, prepareHistory, suggestCategory } from "./categorize";
+import { defaultWindowStart, NOTHING_LOADED, previousWindowStart, periodBounds, mergeExpenses, replaceWindow, fetchExpenses } from "./expenseWindow";
+
+const WRAPPED_YEAR = 2026;
+
+// Builds the person's Wrapped story, or null when they have too few expenses for one.
+// Fetches the whole year itself (exps only holds a recent window) and loads the story
+// code on demand. Throws if either fails.
+const loadWrapped = async (user, cats) => {
+  const { data: rows, error } = await fetchExpenses(supabase, user.id, {
+    fromMs: new Date(WRAPPED_YEAR, 0, 1).getTime(), beforeMs: new Date(WRAPPED_YEAR + 1, 0, 1).getTime(),
+  });
+  if (error) throw error;
+  const { buildWrapped, WRAPPED_MIN } = await import("./wrapped/data");
+  if (rows.length < WRAPPED_MIN) return null;
+  const data = buildWrapped({ exps: rows, cats, fullName: user.user_metadata?.full_name || user.user_metadata?.name, joinedAt: user.created_at });
+  if (!data) return null;
+  const { default: Story } = await import("./wrapped/Wrapped");
+  return { Story, data };
+};
 
 // Categories for users who signed up before the new defaults
 const OLD_DEFAULT_CATEGORIES = [
@@ -265,6 +284,11 @@ export default function ExpenseTracker() {
 
   // ── State ─────────────────────────────────────────────────────────────────
   const [exps,      setExps]      = useState([]);
+  // exps holds only expenses dated from expWindowStart onwards, plus every trip and
+  // uncategorized expense. Anything that totals a period must go through olderNeeded below.
+  const [expWindowStart, setExpWindowStart] = useState(() => defaultWindowStart());
+  const [oldestExpAt,    setOldestExpAt]    = useState(null); // ms of the user's first expense, null = none, 0 = couldn't be checked (so assume older ones exist)
+  const [olderState,     setOlderState]     = useState("idle"); // "idle" | "loading" | "error"
   const [trips,     setTrips]     = useState([]);
   const [dbReady,   setDbReady]   = useState(false);
   const [view,      setView]      = useState("list");
@@ -330,6 +354,9 @@ export default function ExpenseTracker() {
   const [smsTrainingOptOut, setSmsTrainingOptOut] = useState(false);
   const [smsTrainingFeatureAvailable, setSmsTrainingFeatureAvailable] = useState(false);
   const [mindfulPopup, setMindfulPopup] = useState(null);
+  const [wrapped, setWrapped] = useState(null); // { Story, data } while the Wrapped story is open
+  const [wrappedLoading, setWrappedLoading] = useState(false);
+  const [hasWrapped, setHasWrapped] = useState(false); // enough expenses for one: shows the Profile button
   const [mindfulOverrides, setMindfulOverrides] = useState({}); // { [scopeKey]: boolean } — per-session expansion override
   const [insCatExpanded, setInsCatExpanded] = useState(false);
 
@@ -337,19 +364,32 @@ export default function ExpenseTracker() {
   const tRef = useRef({});
   const mRef = useRef({}); // modal swipe-down tracking
   const lastTouchTime = useRef(0); // desktop click detection
+  // Mirrors expWindowStart for async code. `session` changes on every account switch so a
+  // slow fetch for the previous user can't land in the next user's list.
+  const expWindow = useRef({ start: expWindowStart, session: 0, loading: false });
 
   // ── Reset UI state on sign-out / sign-in / account switch ────────────────
   useEffect(() => {
     setProfileMod(false); setKeyMod(false); setCatMod(false); setBankMod(false);
     setTripMod(false); setDetMod(null); setOnboardStep(null); setDelConfirm(false);
+    const windowStart = defaultWindowStart();
+    expWindow.current = { start: windowStart, session: expWindow.current.session + 1, loading: false };
+    setExpWindowStart(windowStart); setOldestExpAt(null); setOlderState("idle");
     setView("list"); setDbReady(false); setExps([]); setTrips([]); setBanks([]);
     setCats(OLD_DEFAULT_CATEGORIES); setUserKey(null); setEditId(null);
     setAmt(""); setNote(""); setCat("personal"); setPay("cash");
-    setMindfulPopup(null); setMindfulOverrides({}); setInsCatExpanded(false);
+    setWrapped(null); setWrappedLoading(false); setHasWrapped(false); setMindfulPopup(null); setMindfulOverrides({}); setInsCatExpanded(false);
     setCatSheet(false); setCatSheetExpanded(null); setCatSheetLimit(30); setCatUndo(null);
     catGroupOrder.current = null;
     setMindfulPrefs({ essentialSigs: [], avoidableSigs: [], reviewedScopes: [], autoMonthlyPopup: true, forceEnabled: false });
   }, [userId]);
+
+  // True while the person is in the middle of something a full-screen story would cover.
+  const busyRef = useRef(() => false);
+  useEffect(() => {
+    busyRef.current = () => view !== "list" || !!(tripMod || detMod || swipeConf || catSheet || confDel || keyMod || catMod
+      || bankMod || profileMod || mindfulPopup) || onboardStep !== null || /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
+  });
 
   // ── Load data + realtime ──────────────────────────────────────────────────
   useEffect(() => {
@@ -359,8 +399,11 @@ export default function ExpenseTracker() {
     let mindfulPopupTimer;
 
     const init = async () => {
-      const [{ data: expRows }, { data: tripRows }, { data: prefsRow }, smsPrefsResult] = await Promise.all([
-        supabase.from("expenses").select("*").eq("user_id", userId).order("date", { ascending: false }),
+      const [expRes, oldestRes, { data: tripRows }, { data: prefsRow, error: prefsError }, smsPrefsResult] = await Promise.all([
+        fetchExpenses(supabase, userId, { fromMs: expWindow.current.start, includeAlways: true }),
+        // The very first expense: tells us whether there is anything older to load, and
+        // whether this is a new user (an empty recent window alone doesn't mean that).
+        supabase.from("expenses").select("date").eq("user_id", userId).order("date", { ascending: true }).limit(1),
         supabase.from("trips").select("*").eq("user_id", userId).order("created_at", { ascending: false }),
         supabase.from("user_prefs").select("cats_json, banks_json, mindful_json").eq("user_id", userId).maybeSingle(),
         // Separate query (not bundled into the select above): sms_training_opt_out is a
@@ -375,7 +418,16 @@ export default function ExpenseTracker() {
       // before the migration is applied. Appears automatically once migrated, no redeploy.
       setSmsTrainingFeatureAvailable(!smsPrefsResult.error);
       setSmsTrainingOptOut(!!smsPrefsResult.data?.sms_training_opt_out);
-      const mappedExps = (expRows || []).map(dbToExp);
+      const mappedExps = expRes.data || [];
+      const hasNoExpenses = !oldestRes.error && oldestRes.data.length === 0;
+      if (oldestRes.data?.length > 0) setOldestExpAt(new Date(oldestRes.data[0].date).getTime());
+      else if (oldestRes.error) setOldestExpAt(0);
+      // sToast is stable (no deps) but declared further down, so it can't be a dependency.
+      if (expRes.error) {
+        sToast("Couldn't load expenses \u2014 check connection", "err");
+        expWindow.current.start = NOTHING_LOADED; // loadOlder then retries the whole first load
+        setExpWindowStart(NOTHING_LOADED);
+      }
       const mappedTrips = (tripRows || []).map(dbToTrip);
       setExps(mappedExps);
       setTrips(mappedTrips);
@@ -398,8 +450,7 @@ export default function ExpenseTracker() {
         } catch {}
       } else {
         // No prefs yet — seed new users with modern category set
-        const isNewUser = (expRows || []).length === 0;
-        if (isNewUser) {
+        if (hasNoExpenses && !prefsError) {
           setCats(NEW_DEFAULT_CATEGORIES);
           supabase.from("user_prefs").upsert({ user_id: userId, cats_json: JSON.stringify(NEW_DEFAULT_CATEGORIES) }).then(() => {});
         }
@@ -420,34 +471,58 @@ export default function ExpenseTracker() {
         reviewedScopes: parsedMindful.reviewedScopes || [],
         autoMonthlyPopup: parsedMindful.autoMonthlyPopup !== false,
         forceEnabled: parsedMindful.forceEnabled === true,
+        wrappedSeen: parsedMindful.wrappedSeen || null, // year of the last Wrapped shown
       };
       setMindfulPrefs(mPrefs);
 
       setDbReady(true);
 
-      try {
-        if (mPrefs.autoMonthlyPopup !== false && !localStorage.getItem(`mindfulReportOptOut_${userId}`)) {
-          const today = new Date();
-          const currKey = `${today.getFullYear()}-${today.getMonth()}`;
-          const lastShown = localStorage.getItem(`lastMindfulReportMonth_${userId}`);
-          if (lastShown !== currKey) {
-            const { eligible, targetMonth } = checkMindfulEligibility(mappedExps, today);
-            if (eligible || mPrefs.forceEnabled === true) {
-              mindfulPopupTimer = setTimeout(() => {
-                if (cancelled) return;
-                const report = buildMindfulReport(mappedExps, { scope: "month", ...targetMonth }, mappedTrips, mPrefs);
-                // Mark "shown this month" at show-time so closing the tab without
-                // dismissing still prevents re-open on next load.
-                try { localStorage.setItem(`lastMindfulReportMonth_${userId}`, currKey); } catch {}
-                setMindfulPopup(report);
-              }, 800);
+      const scheduleMindfulPopup = () => {
+        try {
+          if (mPrefs.autoMonthlyPopup !== false && !localStorage.getItem(`mindfulReportOptOut_${userId}`)) {
+            const today = new Date();
+            const currKey = `${today.getFullYear()}-${today.getMonth()}`;
+            const lastShown = localStorage.getItem(`lastMindfulReportMonth_${userId}`);
+            if (lastShown !== currKey) {
+              const { eligible, targetMonth } = checkMindfulEligibility(mappedExps, today);
+              if (eligible || mPrefs.forceEnabled === true) {
+                mindfulPopupTimer = setTimeout(() => {
+                  if (cancelled) return;
+                  const report = buildMindfulReport(mappedExps, { scope: "month", ...targetMonth }, mappedTrips, mPrefs);
+                  // Mark "shown this month" at show-time so closing the tab without
+                  // dismissing still prevents re-open on next load.
+                  try { localStorage.setItem(`lastMindfulReportMonth_${userId}`, currKey); } catch {}
+                  setMindfulPopup(report);
+                }, 800);
+              }
             }
           }
-        }
-      } catch {}
+        } catch {}
+      };
+
+      // Wrapped opens by itself once per person, and the monthly popup waits for another
+      // open so the two never stack. The seen mark is saved with the prefs (other devices)
+      // and locally. Skipped if prefs failed to load: saving then would wipe real prefs.
+      const wrappedKey = `wrappedSeen_${userId}`;
+      let wrappedSeen = mPrefs.wrappedSeen === WRAPPED_YEAR;
+      try { wrappedSeen = wrappedSeen || localStorage.getItem(wrappedKey) === String(WRAPPED_YEAR); } catch {}
+      if (wrappedSeen) setHasWrapped(true); // only ever marked seen for people who have one
+      if (wrappedSeen || prefsError || hasNoExpenses || cancelled) {
+        scheduleMindfulPopup();
+      } else {
+        loadWrapped(session.user, safeParse(prefsRow?.cats_json) || OLD_DEFAULT_CATEGORIES).then(story => {
+          if (cancelled) return;
+          if (!story) { scheduleMindfulPopup(); return; }
+          setHasWrapped(true);
+          if (busyRef.current()) return; // never cover what they're doing; opens next time
+          try { localStorage.setItem(wrappedKey, String(WRAPPED_YEAR)); } catch {}
+          saveMindfulPrefs({ wrappedSeen: WRAPPED_YEAR });
+          setWrapped(story);
+        }).catch(() => { if (!cancelled) scheduleMindfulPopup(); }); // tries again next open
+      }
 
       // Onboarding: show guide for brand-new users (0 expenses, not previously dismissed)
-      if ((!expRows || expRows.length === 0)) {
+      if (hasNoExpenses) {
         try { if (!localStorage.getItem(`onboarded_${userId}`)) setOnboardStep(0); } catch {}
       }
 
@@ -532,14 +607,19 @@ export default function ExpenseTracker() {
       const staleChannels = [expsChannel, tripsChannel];
       subscribeRealtime();
       staleChannels.forEach(ch => { if (ch) supabase.removeChannel(ch); });
+      const win = expWindow.current;
+      const refetchFrom = Math.min(win.start, defaultWindowStart()); // includes anything "View more" loaded
       const [expRes, tripRes] = await Promise.all([
-        supabase.from("expenses").select("*").eq("user_id", userId).order("date", { ascending: false }),
+        fetchExpenses(supabase, userId, { fromMs: refetchFrom, includeAlways: true }),
         supabase.from("trips").select("*").eq("user_id", userId).order("created_at", { ascending: false }),
       ]);
       // Drop out-of-order results: a slower earlier refetch must not overwrite a newer one.
       if (cancelled || mySeq !== resyncSeq) return;
       // On a failed refetch keep what's on screen rather than blanking the list.
-      if (!expRes.error && expRes.data) setExps(expRes.data.map(dbToExp));
+      if (!expRes.error && expRes.data) {
+        setExps(p => replaceWindow(p, expRes.data, refetchFrom));
+        if (win.start === NOTHING_LOADED) { win.start = refetchFrom; setExpWindowStart(refetchFrom); setOlderState("idle"); }
+      }
       if (!tripRes.error && tripRes.data) setTrips(tripRes.data.map(dbToTrip));
     };
 
@@ -553,7 +633,7 @@ export default function ExpenseTracker() {
       if (expsChannel) supabase.removeChannel(expsChannel);
       if (tripsChannel) supabase.removeChannel(tripsChannel);
     };
-  }, [userId]);
+  }, [userId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onboardReturn = useRef(null); // step to return to after modal closes (current step)
   const onboardAdvance = useRef(null); // step to advance to after modal SAVE
@@ -574,6 +654,17 @@ export default function ExpenseTracker() {
     setMindfulPrefs(next);
     supabase.from("user_prefs").upsert({ user_id: userId, mindful_json: JSON.stringify(next) }).then(() => {}, () => {});
   }, [userId]);
+
+  const openWrapped = async () => {
+    hap(); setWrappedLoading(true);
+    const session_ = expWindow.current.session;
+    let story = null, failed = false;
+    try { story = await loadWrapped(session.user, cats); } catch { failed = true; }
+    if (expWindow.current.session !== session_) return; // signed out or switched account meanwhile
+    setWrappedLoading(false);
+    if (story) { setProfileMod(false); setWrapped(story); }
+    else sToast(failed ? "Couldn't load \u2014 check connection" : "Not enough expenses for a Wrapped", "err");
+  };
 
   const dismissMindfulPopup = useCallback((optOut = false) => {
     setMindfulPopup(null);
@@ -643,7 +734,7 @@ export default function ExpenseTracker() {
   const uncatCount = useMemo(() => exps.filter(e => e.category === "uncategorized" && !e.tripId).length, [exps]);
   // Real categories only (no trips) — the sheet files into categories.
   const sheetCats = useMemo(() => cats.filter(c => !c.hidden), [cats]);
-  // Only computed while the sheet is open; suggestions scan the whole history.
+  // Only computed while the sheet is open; suggestions learn from the loaded expenses.
   // Card order is frozen when the sheet opens (new groups go to the bottom) so a payment
   // arriving via realtime can't reshuffle cards under the user's finger mid-tap.
   const catGroupOrder = useRef(null);
@@ -863,10 +954,11 @@ export default function ExpenseTracker() {
     setTName(""); setTBudg(""); setTIcon("\u2708\uFE0F"); setTripMod(false);
   }, [tName, tBudg, tIcon, editTripId, trips, userId, sToast]);
 
-  const canDelTrip = useCallback((t) => hSince(t.createdAt) <= 48 || !exps.some(e => e.tripId === t.id), [exps]);
+  // If expenses failed to load, a full trip looks empty: never treat it as deletable then.
+  const canDelTrip = useCallback((t) => hSince(t.createdAt) <= 48 || (expWindowStart !== NOTHING_LOADED && !exps.some(e => e.tripId === t.id)), [exps, expWindowStart]);
 
   const doDelTrip = useCallback((t) => {
-    if (!canDelTrip(t)) { sToast("Has entries & >48hrs", "err"); return; }
+    if (!canDelTrip(t)) { sToast(expWindowStart === NOTHING_LOADED ? "Expenses haven't loaded \u2014 try again" : "Has entries & >48hrs", "err"); return; }
     setTrips(p => p.map(x => x.id === t.id ? { ...x, archived: true } : x));
     setExps(p => p.map(e => e.tripId === t.id ? { ...e, tripId: null, category: "personal" } : e));
     setConfDel(null); setTripDet(null); sToast("Trip deleted");
@@ -876,7 +968,7 @@ export default function ExpenseTracker() {
     ]).then(results => {
       if (results.some(r => r.error)) sToast("Sync error", "err");
     });
-  }, [canDelTrip, sToast]);
+  }, [canDelTrip, expWindowStart, sToast]);
 
   const pinT = useCallback((id) => {
     setTrips(p => p.map(t => t.id === id ? { ...t, pinned: true } : t)); sToast("Pinned");
@@ -904,6 +996,15 @@ export default function ExpenseTracker() {
   }, [sToast]);
 
   // ── Filtered list ─────────────────────────────────────────────────────────
+  const isLoadedFrom = (ms) => oldestExpAt === null || Math.max(ms, oldestExpAt) >= expWindowStart;
+
+  const histBounds = periodBounds(
+    histPeriod === "year" ? { scope: "year", year: histYear }
+      : histPeriod === "week" ? { scope: "week", weekStart: histWeek.weekStart }
+      : { scope: "month", year: histMonth.year, month: histMonth.month });
+  // True when the History list is missing older rows of the selected period.
+  const histIncomplete = !selTrip && !isLoadedFrom(histBounds.start);
+
   const filtered = useMemo(() => {
     let l = [...exps];
     // Trip view shows all trip entries regardless of the History period filter.
@@ -912,6 +1013,10 @@ export default function ExpenseTracker() {
     } else {
       const histAsPeriod = histPeriod === "year" ? { scope: "year", year: histYear } : histPeriod === "week" ? { scope: "week", weekStart: histWeek.weekStart } : { scope: "month", year: histMonth.year, month: histMonth.month };
       l = l.filter(e => inPeriodFor(e, histAsPeriod));
+      // Trip and uncategorized rows are loaded for all dates. Leave out the ones older than
+      // the loaded window so the list and its total cover exactly the dates it says.
+      // (After a failed first load there is no window; still show anything just added.)
+      if (histIncomplete && expWindowStart !== NOTHING_LOADED) l = l.filter(e => new Date(e.date).getTime() >= expWindowStart);
       if (fCat !== "all") {
         if (fCat.startsWith("trip_")) l = l.filter(e => e.tripId === fCat.replace("trip_", ""));
         else l = l.filter(e => e.category === fCat && !e.tripId);
@@ -927,7 +1032,7 @@ export default function ExpenseTracker() {
       });
     }
     return l; // exps is always newest-first; filtering preserves that order
-  }, [exps, fCat, fPay, sq, selTrip, allCats, histPeriod, histMonth, histYear, histWeek]);
+  }, [exps, fCat, fPay, sq, selTrip, allCats, histPeriod, histMonth, histYear, histWeek, histIncomplete, expWindowStart]);
 
   // ── Export ────────────────────────────────────────────────────────────────
   const esc = useCallback((v) => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"), []);
@@ -1402,6 +1507,55 @@ ${breakdownHtml}
     });
   }, []);
 
+  // ── Loading older expenses ────────────────────────────────────────────────
+  // Extends the loaded window back to targetMs. One fetch at a time; the effect below
+  // re-runs when it finishes, so a request made meanwhile is picked up then.
+  // Resolves to false only when the fetch failed.
+  const loadOlder = useCallback(async (targetMs) => {
+    const win = expWindow.current;
+    if (!userId || win.loading || targetMs >= win.start) return true;
+    win.loading = true;
+    setOlderState("loading");
+    const firstLoad = win.start === NOTHING_LOADED;
+    if (firstLoad) targetMs = Math.min(targetMs, defaultWindowStart());
+    const { data, error } = await fetchExpenses(supabase, userId,
+      { fromMs: targetMs, beforeMs: firstLoad ? null : win.start, includeAlways: firstLoad });
+    if (expWindow.current !== win) return true; // signed out or switched account meanwhile
+    win.loading = false;
+    if (error) { setOlderState("error"); return false; }
+    win.start = targetMs;
+    setExps(p => mergeExpenses(p, data));
+    setExpWindowStart(targetMs);
+    setOlderState("idle");
+    return true;
+  }, [userId]);
+
+  // How far back the current screen needs data, or null. Insights totals and comparisons
+  // must be complete, so they load by themselves. History loads by itself for a past month
+  // or week; a year shows its loaded part with a "View more" button.
+  let olderNeeded = null;
+  if (dbReady && view === "insights") {
+    const starts = [insAsPeriod, prevAsPeriod].map(p => periodBounds(p).start);
+    olderNeeded = Math.min(...starts);
+  } else if (dbReady && view === "list" && histIncomplete && (histPeriod !== "year" || histBounds.end <= expWindowStart)) {
+    olderNeeded = histBounds.start;
+  }
+  if (olderNeeded !== null && isLoadedFrom(olderNeeded)) olderNeeded = null;
+  // Not retried automatically after an error: none of these values change on failure.
+  useEffect(() => {
+    if (olderNeeded !== null) loadOlder(olderNeeded);
+  }, [olderNeeded, expWindowStart, loadOlder]);
+
+  const viewMoreExpenses = () => { hap(); loadOlder(olderNeeded ?? previousWindowStart(expWindowStart)); };
+
+  // Exports must never silently cover half a period. The PDF opens a window, which needs a
+  // direct tap, so load first and ask for a second tap instead of exporting afterwards.
+  const exportIfComplete = (doExport) => {
+    if (!histIncomplete) { doExport(); return; }
+    sToast("Loading older expenses \u2014 tap again to export");
+    loadOlder(histBounds.start).then(loaded => { if (!loaded) sToast("Couldn't load older expenses", "err"); });
+  };
+
   // ── Velocity chip: projected end-of-period spend vs previous period ───────
   const velocityChip = useMemo(() => {
     const now = new Date();
@@ -1680,23 +1834,24 @@ ${breakdownHtml}
             )}
 
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 2px", fontSize: 14, color: G.t3, borderBottom: `1px solid ${G.lt}`, marginBottom: 6 }}>
-              <span>{filtered.length} entries{filtered.length > 0 && (() => {
+              {/* A past month still loading has no count or total yet: "0 entries, \u20B90" would be wrong */}
+              {olderNeeded !== null ? <span>{olderState === "error" ? "Couldn't load older expenses" : "Loading older expenses\u2026"}</span> : <span>{filtered.length} entries{histIncomplete ? ` since ${new Date(Math.max(expWindowStart, histBounds.start)).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}` : filtered.length > 0 && (() => {
                 const dates = filtered.map(e => new Date(e.date));
                 const oldest = new Date(Math.min(...dates));
                 const newest = new Date(Math.max(...dates));
                 if (sameDay(oldest, newest)) return ` · ${dayLbl(oldest)}`;
                 return ` · ${oldest.toLocaleDateString("en-IN", { day: "numeric", month: "short" })} – ${newest.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}`;
-              })()}</span>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              })()}</span>}
+              {olderNeeded === null && <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 {filtered.length > 0 && (<>
-                  <button onClick={doExportXLSX} style={{ background: "none", border: `1.5px solid ${G.bdr}`, borderRadius: 8, padding: "3px 9px", fontSize: 11, fontWeight: 700, color: G.t3, cursor: "pointer", letterSpacing: 0.3 }}>Excel</button>
-                  <button onClick={doExportPDF} style={{ background: G.bg2, border: `1.5px solid ${G.bdr}`, borderRadius: 8, padding: "3px 9px", fontSize: 11, fontWeight: 700, color: G.t2, cursor: "pointer", letterSpacing: 0.3 }}>PDF</button>
+                  <button onClick={() => exportIfComplete(doExportXLSX)} style={{ background: "none", border: `1.5px solid ${G.bdr}`, borderRadius: 8, padding: "3px 9px", fontSize: 11, fontWeight: 700, color: G.t3, cursor: "pointer", letterSpacing: 0.3 }}>Excel</button>
+                  <button onClick={() => exportIfComplete(doExportPDF)} style={{ background: G.bg2, border: `1.5px solid ${G.bdr}`, borderRadius: 8, padding: "3px 9px", fontSize: 11, fontWeight: 700, color: G.t2, cursor: "pointer", letterSpacing: 0.3 }}>PDF</button>
                 </>)}
                 <span style={{ fontWeight: 800, fontSize: 16, color: G.t1 }}>{formatINR(filtered.reduce((s, e) => e.category === "investment" ? s : s + e.amount, 0))}</span>
-              </div>
+              </div>}
             </div>
 
-            {filtered.length === 0 ? (
+            {filtered.length === 0 && histIncomplete ? null : filtered.length === 0 ? (
               <div style={{ textAlign: "center", padding: "50px 0", color: G.tm }}><div style={{ fontSize: 36, marginBottom: 8 }}>{"\u2014"}</div><div style={{ fontSize: 16 }}>No expenses found</div></div>
             ) : (
               <div style={{ paddingBottom: 16 }}>
@@ -1750,12 +1905,30 @@ ${breakdownHtml}
                 })()}
               </div>
             )}
+
+            {histIncomplete && (
+              <div style={{ padding: "8px 0 24px", textAlign: "center" }}>
+                <div role="status" style={{ fontSize: 13, color: "#666", marginBottom: 8 }}>
+                  {olderState === "error" ? "Couldn't load older expenses" : olderNeeded !== null ? "This can take a moment" : `Total covers ${tds(Math.max(expWindowStart, histBounds.start))} onwards`}
+                </div>
+                <button onClick={viewMoreExpenses} disabled={olderState === "loading"}
+                  style={{ width: "100%", minHeight: 48, borderRadius: 12, border: `2px solid ${G.bdr}`, background: G.bg, color: G.t1, fontSize: 15, fontWeight: 700, cursor: "pointer" }}>
+                  {olderState === "loading" ? "Loading\u2026" : olderState === "error" ? "Try again" : "View more"}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         {/* ══════ INSIGHTS ══════ */}
         {dbReady && view === "insights" && (
           <div style={{ padding: "16px 16px" }}>
+            {olderNeeded !== null && (
+              <div role="status" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", minHeight: 44, padding: "0 14px", marginBottom: 12, borderRadius: 12, background: G.bg2, fontSize: 14, color: G.t2 }}>
+                <span>{olderState === "error" ? "Couldn't load older expenses. Totals below aren't complete." : "Loading older expenses\u2026 Totals below aren't complete yet."}</span>
+                {olderState === "error" && <button onClick={viewMoreExpenses} style={{ minHeight: 44, border: "none", background: "none", fontSize: 14, fontWeight: 700, color: G.t1, cursor: "pointer" }}>Try again</button>}
+              </div>
+            )}
 
             {/* Period navigator */}
             <div style={{ marginBottom: 14 }}>
@@ -2599,6 +2772,8 @@ ${breakdownHtml}
         </div>
       )}
 
+      {wrapped && <wrapped.Story data={wrapped.data} onClose={() => setWrapped(null)} />}
+
       {/* ══════ MINDFUL POPUP MODAL ══════ */}
       {mindfulPopup && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.5)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 999 }} onClick={() => dismissMindfulPopup()}>
@@ -2700,6 +2875,10 @@ ${breakdownHtml}
               </div>
               <div style={{ fontSize: 11, color: G.t3, marginTop: 4 }}>Used in exported reports.</div>
             </div>
+
+            {hasWrapped && <button onClick={openWrapped} disabled={wrappedLoading} style={{ width: "100%", minHeight: 52, marginBottom: 16, padding: "12px 14px", borderRadius: 10, border: "none", background: "#F5B50A", color: "#15110B", fontSize: 15, fontWeight: 700, textAlign: "left", cursor: "pointer" }}>
+              {wrappedLoading ? "Loading\u2026" : `Play your ${WRAPPED_YEAR} Wrapped`}
+            </button>}
 
             <div style={{ borderTop: `1px solid ${G.lt}`, paddingTop: 16, marginBottom: 16 }}>
               <div style={{ fontSize: 11, fontWeight: 700, color: G.t3, letterSpacing: 1, textTransform: "uppercase", marginBottom: 8 }}>Preferences</div>
