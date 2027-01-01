@@ -40,12 +40,6 @@ All update local React state and then fire-and-forget the Supabase call inside `
 
 *Mitigation:* add a top-level error boundary with a "Reload" fallback. Log the error to `console.error` (visible in browser devtools).
 
-### `functions/api/stats.js` returns `ok: true` on DB failure
-
-Around `stats.js:40-45`, when the Supabase query errors out, the handler still responds with `{ ok: true, …null counts }`. Clients can't distinguish "user has no expenses this period" from "DB query failed". Pre-existing bug, not from this incident.
-
-*Mitigation:* return `{ ok: false, error }` 500 on Supabase error.
-
 ### No tests on the SMS parser
 
 `functions/api/log-sms.js` is ~580 lines of bank-specific regex/string parsing. Every change is verified manually by curling a few representative SMS strings. Bank message formats change without notice, and regressions are silent — the iOS Shortcut just stops categorizing correctly.

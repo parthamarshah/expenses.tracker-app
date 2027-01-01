@@ -74,85 +74,75 @@ export default function Auth() {
   return <AuthInner />;
 }
 
-function useStats() {
-  const [state, setState] = useState({ stats: null, status: "loading" });
+// Anonymous daily counts for the last 7 days, or null until (and unless) they load.
+function useDailyCounts() {
+  const [daily, setDaily] = useState(null);
   useEffect(() => {
     fetch("/api/stats").then(r => r.json())
-      .then(d => setState(d.ok ? { stats: d, status: "success" } : { stats: null, status: "error" }))
-      .catch(() => setState({ stats: null, status: "error" }));
+      .then(d => { if (d.ok && Array.isArray(d.daily) && d.daily.some(x => x.count > 0)) setDaily(d.daily); })
+      .catch(() => {}); // the page works without them
   }, []);
-  return state;
+  return daily;
 }
 
-function useStatsHistory() {
-  const [state, setState] = useState({ history: null, status: "loading" });
-  useEffect(() => {
-    fetch("/api/stats-history").then(r => r.json())
-      .then(d => setState(d.ok ? { history: d.weeks, status: "success" } : { history: null, status: "error" }))
-      .catch(() => setState({ history: null, status: "error" }));
-  }, []);
-  return state;
-}
-
-function ActivityChart({ weeks }) {
-  if (!weeks || weeks.length < 2) return null;
-  const W = 280, H = 90;
-  const points = weeks.map((w, i) => ({
-    x: 4 + (i / (weeks.length - 1)) * (W - 8),
-    entries: w.entries,
-  }));
-  const maxVal = Math.max(1, ...points.map(p => p.entries));
-  const toY = (v) => H - 16 - Math.round((v / maxVal) * (H - 28));
-  const linePath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${toY(p.entries)}`).join(" ");
-  const areaPath = `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${H - 16} L ${points[0].x.toFixed(1)} ${H - 16} Z`;
-  const last = points[points.length - 1];
-  const endY = toY(last.entries);
+// The last 7 finished days as bars, busiest in black. Shows nothing if the numbers aren't there.
+function WeekBars({ daily }) {
+  const total = daily.reduce((sum, d) => sum + d.count, 0);
+  const max = Math.max(...daily.map(d => d.count));
+  const weekday = (day, style) => new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { weekday: style, timeZone: "UTC" });
+  const busiest = daily.filter(d => d.count === max);
+  const note = busiest.length === 1 ? `${weekday(busiest[0].day, "long")} was the busiest.` : "";
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: 90 }}>
-      <defs>
-        <linearGradient id="cg" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#FF9500" stopOpacity="0.25" />
-          <stop offset="100%" stopColor="#FF9500" stopOpacity="0.02" />
-        </linearGradient>
-      </defs>
-      <path d={areaPath} fill="url(#cg)" />
-      <path d={linePath} fill="none" stroke="#FF9500" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx={last.x.toFixed(1)} cy={endY} r={3} fill="#FF9500" />
-      <line x1={4} y1={H - 16} x2={W - 4} y2={H - 16} stroke={G.bdr} strokeWidth={1} />
-      <text x={W - 4} y={H - 5} fontSize={7} fill="#FF9500" textAnchor="end">{last.entries.toLocaleString("en-IN")} last week</text>
-    </svg>
+    <div>
+      <div role="img" aria-label={`Expenses logged each day over the last 7 days. ${note}`}
+           style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 8, height: "clamp(72px, 20dvh, 190px)" }}>
+        {daily.map(d => (
+          <div key={d.day} style={{ display: "grid", gridTemplateRows: "minmax(0, 1fr) auto" }}>
+            <div style={{ alignSelf: "end", height: `${(d.count / max) * 100}%`, minHeight: 3, borderRadius: 6,
+                          background: busiest.length === 1 && d.count === max ? G.t1 : "#DCDCDC" }} />
+            <div style={{ fontSize: 13, lineHeight: "16px", marginTop: 6, color: "#666", textAlign: "center" }}>{weekday(d.day, "narrow")}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{ fontSize: 16, lineHeight: 1.4, color: G.t2, marginTop: 14 }}>
+        <strong style={{ color: G.t1 }}>{total.toLocaleString("en-IN")} expenses</strong> logged here in the last 7 days. {note}
+      </div>
+    </div>
   );
 }
 
 function AuthInner() {
-  const [mode,     setMode]     = useState("login");   // "login" | "register" | "forgot"
+  const [mode,     setMode]     = useState("start");   // "start" | "login" | "register" | "forgot"
   const [email,    setEmail]    = useState("");
   const [password, setPassword] = useState("");
   const [err,      setErr]      = useState("");
   const [info,     setInfo]     = useState("");
   const [busy,     setBusy]     = useState(false);
-  const { stats, status: statsStatus } = useStats();
-  const { history, status: historyStatus } = useStatsHistory();
-  const [statsShown, setStatsShown] = useState(false);
-  const reduceMotion = typeof window !== "undefined" && window.matchMedia
-    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const daily = useDailyCounts();
+
+  // Coming back from Google's page with the back button restores this page as it was left,
+  // with the buttons still disabled.
   useEffect(() => {
-    if (statsStatus === "success") {
-      if (reduceMotion) { setStatsShown(true); return; }
-      const raf = requestAnimationFrame(() => setStatsShown(true));
-      return () => cancelAnimationFrame(raf);
-    }
-  }, [statsStatus, reduceMotion]);
+    const onShow = (e) => { if (e.persisted) setBusy(false); };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, []);
 
   const reset = (m) => { setMode(m); setErr(""); setInfo(""); };
 
   const handleGoogle = async () => {
     setBusy(true);
-    const { error } = await supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: { redirectTo: "https://expenses.gurjarbooks.com" },
-    });
-    if (error) { setErr(error.message); setBusy(false); }
+    setErr("");
+    try {
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: { redirectTo: "https://expenses.gurjarbooks.com" },
+      });
+      if (error) { setErr(error.message); setBusy(false); return; }
+      // Normally the page has left for Google by now. If that was stopped or dismissed
+      // (the installed app has no reload button), make the buttons work again.
+      setTimeout(() => setBusy(false), 8000);
+    } catch { setErr("Couldn't open Google. Check your connection."); setBusy(false); }
   };
 
   const handleForgot = async () => {
@@ -182,6 +172,7 @@ function AuthInner() {
   };
 
   const handle = async () => {
+    if (busy) return;
     if (mode === "forgot") { handleForgot(); return; }
     setErr(""); setInfo("");
     if (!email.trim() || !password) { setErr("Email and password required"); return; }
@@ -215,30 +206,41 @@ function AuthInner() {
     } finally { setBusy(false); }
   };
 
-  return (
-    <div style={{ maxWidth: 390, margin: "0 auto", minHeight: "100dvh", display: "flex",
-                  flexDirection: "column", justifyContent: "center", background: G.bg,
-                  fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif",
-                  padding: "0 24px", boxSizing: "border-box" }}>
+  const textButton = { background: "none", border: "none", padding: "0 4px", minHeight: 44, fontSize: 15, color: G.t2, cursor: "pointer" };
+  const bigButton = { width: "100%", height: 54, borderRadius: 14, fontSize: 17, fontWeight: 700, cursor: busy ? "default" : "pointer",
+                      display: "flex", alignItems: "center", justifyContent: "center", gap: 10 };
 
-      <div style={{ textAlign: "center", marginBottom: 36 }}>
-        <div style={{ width: 56, height: 56, borderRadius: 14, background: G.bk, color: G.wh,
-                      display: "inline-flex", alignItems: "center", justifyContent: "center",
-                      fontSize: 26, fontWeight: 800, marginBottom: 16 }}>₹</div>
-        <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: -0.5, color: G.t1 }}>Expense Tracker</div>
-        <div style={{ fontSize: 15, color: G.t3, marginTop: 6 }}>
-          {mode === "login"    ? "Sign in to your account"
-          : mode === "register" ? "Create a new account"
-          :                       "Reset your password"}
-        </div>
+  return (
+    <div style={{ maxWidth: 430, margin: "0 auto", minHeight: "100dvh", display: "flex",
+                  flexDirection: "column", background: G.bg, color: G.t1,
+                  fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif",
+                  padding: "max(24px, env(safe-area-inset-top)) 24px max(20px, env(safe-area-inset-bottom))", boxSizing: "border-box" }}>
+
+      <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 16, fontWeight: 700 }}>
+        <div style={{ width: 34, height: 34, borderRadius: 9, background: G.bk, color: G.wh, display: "grid", placeItems: "center", fontSize: 17, fontWeight: 800 }}>₹</div>
+        Expense Tracker
       </div>
 
-      {err  && <div style={{ background: "#FFF0F0", border: "1.5px solid #FFCCCC", borderRadius: 10,
+      <h1 style={{ fontSize: mode === "start" ? "clamp(28px, 8.8vw, 40px)" : 28, lineHeight: 1.08, letterSpacing: -1.2, fontWeight: 800, margin: mode === "start" ? "24px 0 0" : "24px 0 22px" }}>
+        {mode === "start" ? <>Your bank texts you.<br />This writes it down.</>
+          : mode === "login" ? "Sign in with email"
+          : mode === "register" ? "Create an account"
+          : "Reset your password"}
+      </h1>
+
+      {/* Takes up the free space, so the buttons stay at the bottom within thumb reach */}
+      {mode === "start" && (
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "center", padding: "20px 0" }}>
+          {daily && <WeekBars daily={daily} />}
+        </div>
+      )}
+
+      {err  && <div role="alert" style={{ background: "#FFF0F0", border: "1.5px solid #FFCCCC", borderRadius: 10,
                              padding: "12px 16px", fontSize: 14, color: "#CC0000", marginBottom: 14 }}>
         {err === "__exists__" ? (<>Account already exists — <button onClick={() => reset("login")} style={{ background: "none", border: "none", padding: 0, fontSize: 14, fontWeight: 700, color: "#CC0000", cursor: "pointer", textDecoration: "underline" }}>try signing in</button></>) : err}
       </div>}
       {info && (info === "__confirm__" ? (
-        <div style={{ background: "#F0F7FF", border: "2px solid #CCE0FF", borderRadius: 14,
+        <div role="status" style={{ background: "#F0F7FF", border: "2px solid #CCE0FF", borderRadius: 14,
                       padding: "18px 18px", marginBottom: 16, textAlign: "center" }}>
           <div style={{ fontSize: 32, marginBottom: 8 }}>✓</div>
           <div style={{ fontSize: 16, fontWeight: 700, color: "#0055CC", marginBottom: 6 }}>Confirmation Email Sent!</div>
@@ -248,140 +250,58 @@ function AuthInner() {
           <button onClick={handleResend} disabled={resending} style={{ background: "none", border: "none", padding: 0, fontSize: 14, fontWeight: 700, color: "#0055CC", cursor: "pointer", textDecoration: "underline" }}>{resending ? "Sending…" : "Resend email"}</button>
         </div>
       ) : (
-        <div style={{ background: "#F0F7FF", border: "1.5px solid #CCE0FF", borderRadius: 10,
+        <div role="status" style={{ background: "#F0F7FF", border: "1.5px solid #CCE0FF", borderRadius: 10,
                       padding: "12px 16px", fontSize: 14, color: "#0055CC", marginBottom: 14 }}>{info}</div>
       ))}
 
-      {/* Email */}
-      <input type="email" placeholder="Email" value={email} autoComplete="email"
-             onChange={e => setEmail(e.target.value)} onKeyDown={e => e.key === "Enter" && handle()}
-             style={inp} />
-
-      {/* Password (hidden on forgot mode) */}
-      {mode !== "forgot" && (
-        <input type="password" placeholder="Password (min 6 chars)" value={password}
-               autoComplete={mode === "login" ? "current-password" : "new-password"}
-               onChange={e => setPassword(e.target.value)} onKeyDown={e => e.key === "Enter" && handle()}
-               style={{ ...inp, marginBottom: mode === "login" ? 4 : 20 }} />
-      )}
-
-      {/* Forgot password link (login mode only) */}
-      {mode === "login" && (
-        <div style={{ textAlign: "right", marginBottom: 16 }}>
-          <button onClick={() => reset("forgot")}
-                  style={{ background: "none", border: "none", padding: 0, fontSize: 13,
-                           color: G.t3, cursor: "pointer" }}>
-            Forgot password?
-          </button>
-        </div>
-      )}
-
-      {/* Primary action button */}
-      <button onClick={handle} disabled={busy}
-              style={{ width: "100%", padding: 16, borderRadius: 14, border: "none",
-                       background: busy ? G.tm : G.bk, color: G.wh, fontSize: 18,
-                       fontWeight: 700, cursor: busy ? "default" : "pointer", marginBottom: 14 }}>
-        {busy ? "…"
-          : mode === "login"    ? "Sign In"
-          : mode === "register" ? "Create Account"
-          :                       "Send Reset Link"}
-      </button>
-
-      {/* Google OAuth (login / register only) */}
-      {mode !== "forgot" && (
+      {mode === "start" ? (<>
         <button onClick={handleGoogle} disabled={busy}
-                style={{ width: "100%", padding: 14, borderRadius: 14,
-                         border: `2px solid ${G.bdr}`, background: G.bg,
-                         color: G.t1, fontSize: 16, fontWeight: 600,
-                         cursor: busy ? "default" : "pointer", display: "flex",
-                         alignItems: "center", justifyContent: "center", gap: 10 }}>
-          <svg width="20" height="20" viewBox="0 0 24 24">
+                style={{ ...bigButton, border: "none", background: busy ? "#767676" : G.t1, color: G.wh, marginBottom: 10 }}>
+          <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true" style={{ background: G.wh, borderRadius: "50%", padding: 3, boxSizing: "border-box" }}>
             <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
             <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
             <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"/>
             <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
           </svg>
-          Continue with Google
+          {busy ? "Opening Google\u2026" : "Continue with Google"}
         </button>
-      )}
+        <button onClick={() => reset("login")} disabled={busy}
+                style={{ ...bigButton, border: `1.5px solid ${G.bdr}`, background: G.bg, color: G.t1 }}>Use email</button>
+      </>) : (
+      <form onSubmit={e => { e.preventDefault(); handle(); }}>
+        <input type="email" placeholder="Email" aria-label="Email" value={email} autoComplete="username" autoFocus
+               onChange={e => setEmail(e.target.value)}
+               style={{ ...inp, background: G.bg }} />
 
-      {/* Mode switcher */}
-      <div style={{ textAlign: "center", marginTop: 20, fontSize: 15, color: G.t3 }}>
-        {mode === "login" ? (
-          <>No account? <button onClick={() => reset("register")}
-            style={{ background: "none", border: "none", padding: 0, fontSize: 15, fontWeight: 700, color: G.t1, cursor: "pointer" }}>Register</button></>
-        ) : mode === "register" ? (
-          <>Have an account? <button onClick={() => reset("login")}
-            style={{ background: "none", border: "none", padding: 0, fontSize: 15, fontWeight: 700, color: G.t1, cursor: "pointer" }}>Sign In</button></>
-        ) : (
-          <button onClick={() => reset("login")}
-            style={{ background: "none", border: "none", padding: 0, fontSize: 15, fontWeight: 700, color: G.t1, cursor: "pointer" }}>Back to Sign In</button>
+        {mode !== "forgot" && (
+          <input type="password" placeholder={mode === "register" ? "Password (min 6 characters)" : "Password"} aria-label="Password" value={password}
+                 autoComplete={mode === "login" ? "current-password" : "new-password"}
+                 onChange={e => setPassword(e.target.value)}
+                 style={{ ...inp, background: G.bg }} />
         )}
-      </div>
 
-      {mode === "login" && (
-        <div style={{ textAlign: "center", marginTop: 14, fontSize: 12, color: G.tm, lineHeight: 1.5 }}>
-          Forgot which email you used? Try your common addresses, or use Google sign-in if that's how you registered.
-        </div>
-      )}
+        <button type="submit" disabled={busy}
+                style={{ ...bigButton, border: "none", background: busy ? "#767676" : G.t1, color: G.wh, marginBottom: 6 }}>
+          {busy ? (mode === "login" ? "Signing in\u2026" : mode === "register" ? "Creating account\u2026" : "Sending\u2026")
+            : mode === "login"    ? "Sign In"
+            : mode === "register" ? "Create Account"
+            :                       "Send Reset Link"}
+        </button>
 
-      {/* Anonymous aggregate stats + activity chart */}
-      {(statsStatus === "loading" || stats) && (
-        <div style={{ marginTop: 28, borderTop: `1px solid ${G.bdr}`, paddingTop: 20,
-                      opacity: statsStatus === "loading" || statsShown ? 1 : 0,
-                      transform: reduceMotion || statsStatus === "loading" || statsShown ? "translateY(0)" : "translateY(6px)",
-                      transition: reduceMotion ? "none" : "opacity 280ms ease, transform 280ms ease" }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: G.tm, textTransform: "uppercase",
-                        letterSpacing: 1.2, textAlign: "center", marginBottom: 12 }}>
-            Community Stats
-          </div>
-          {statsStatus === "loading" ? (
-            <div style={{ display: "flex", gap: 8 }}>
-              {[0, 1, 2].map(i => (
-                <div key={i} style={{ flex: 1, height: 62, background: G.bg2,
-                                      border: `1px solid ${G.bdr}`, borderRadius: 12 }} />
-              ))}
-            </div>
-          ) : (
-            <>
-              <div style={{ display: "flex", gap: 8 }}>
-                {[
-                  { label: "Expenses logged", value: stats.total_expenses.toLocaleString("en-IN") },
-                  { label: "Last 7 days", value: stats.expenses_this_week.toLocaleString("en-IN") },
-                  { label: "Active users (7d)", value: stats.active_users_this_week.toLocaleString("en-IN") },
-                ].map(s => (
-                  <div key={s.label} style={{ flex: 1, textAlign: "center", background: G.bg2,
-                                              border: `1px solid ${G.bdr}`, borderRadius: 12, padding: "10px 6px" }}>
-                    <div style={{ fontSize: 19, fontWeight: 800, color: G.t1, letterSpacing: -0.5 }}>
-                      {s.value}
-                    </div>
-                    <div style={{ fontSize: 10, color: G.t3, marginTop: 3, lineHeight: 1.3 }}>
-                      {s.label}
-                    </div>
-                  </div>
-                ))}
-              </div>
-              {stats.active_users_this_week > 0 && stats.expenses_this_week < 1000
-                && Math.round(stats.expenses_this_week / stats.active_users_this_week) >= 1 && (
-                <div style={{ textAlign: "center", fontSize: 12, fontWeight: 500, color: G.t2, marginTop: 10 }}>
-                  {(() => {
-                    const avg = Math.round(stats.expenses_this_week / stats.active_users_this_week);
-                    return `~${avg} ${avg === 1 ? "entry" : "entries"} per active user this week`;
-                  })()}
-                </div>
-              )}
-              {historyStatus === "success" && history && history.length >= 2 && (
-                <div style={{ background: G.bg2, borderRadius: 12, padding: "12px 12px 8px", marginTop: 14 }}>
-                  <div style={{ fontSize: 10, color: G.t3, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 8 }}>
-                    Activity · last {history.length} weeks
-                  </div>
-                  <ActivityChart weeks={history} />
-                </div>
-              )}
-            </>
+        <div style={{ display: "flex", justifyContent: "space-between" }}>
+          {mode === "login" && (<>
+            <button type="button" disabled={busy} onClick={() => reset("register")} style={textButton}>No account? <strong style={{ color: G.t1 }}>Register</strong></button>
+            <button type="button" disabled={busy} onClick={() => reset("forgot")} style={textButton}>Forgot password?</button>
+          </>)}
+          {mode === "register" && (
+            <button type="button" disabled={busy} onClick={() => reset("login")} style={textButton}>Have an account? <strong style={{ color: G.t1 }}>Sign In</strong></button>
           )}
         </div>
-      )}
+        {/* Google accounts have no password here, so point them back to the Google button */}
+        <button type="button" disabled={busy} onClick={() => reset(mode === "forgot" ? "login" : "start")} style={textButton}>
+          {mode === "forgot" ? "Back to Sign In" : "Back, or use Google instead"}
+        </button>
+      </form>)}
     </div>
   );
 }
